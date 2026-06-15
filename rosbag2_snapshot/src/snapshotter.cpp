@@ -58,6 +58,19 @@ using std::shared_ptr;
 using std::string;
 using std_srvs::srv::SetBool;
 
+namespace
+{
+// Current local datetime as a string such as 2018-05-22-14-28-51, used to build bag names.
+std::string currentDateTimeStr()
+{
+  std::stringstream msg;
+  const auto now = std::chrono::system_clock::now();
+  const auto now_in_t = std::chrono::system_clock::to_time_t(now);
+  msg << std::put_time(std::localtime(&now_in_t), "%Y-%m-%d-%H-%M-%S");
+  return msg.str();
+}
+}  // namespace
+
 const rclcpp::Duration SnapshotterTopicOptions::NO_DURATION_LIMIT = rclcpp::Duration(-1s);
 const int32_t SnapshotterTopicOptions::NO_MEMORY_LIMIT = -1;
 const rclcpp::Duration SnapshotterTopicOptions::INHERIT_DURATION_LIMIT = rclcpp::Duration(0s);
@@ -133,7 +146,7 @@ rclcpp::Duration MessageQueue::duration() const
   return queue_.back().time - queue_.front().time;
 }
 
-bool MessageQueue::preparePush(int32_t size, rclcpp::Time const & time)
+bool MessageQueue::preparePush(int64_t size, rclcpp::Time const & time)
 {
   // If new message is older than back of queue, time has gone backwards and buffer must be cleared
   if (!queue_.empty() && time < queue_.back().time) {
@@ -193,14 +206,15 @@ int64_t MessageQueue::getMessageSize(SnapshotMessage const & snapshot_msg) const
 
 void MessageQueue::_push(SnapshotMessage const & _out)
 {
-  int32_t size = _out.msg->size();
+  // Account for the full stored size (payload + metadata) consistently, both when deciding
+  // whether the message fits and when tracking the running total.
+  const int64_t size = getMessageSize(_out);
   // If message cannot be added without violating limits, it must be dropped
   if (!preparePush(size, _out.time)) {
     return;
   }
   queue_.push_back(_out);
-  // Add size of new message to running count to maintain correctness
-  size_ += getMessageSize(_out);
+  size_ += size;
 }
 
 SnapshotMessage MessageQueue::_pop()
@@ -383,25 +397,9 @@ void Snapshotter::fixTopicOptions(SnapshotterTopicOptions & options)
   }
 }
 
-bool Snapshotter::postfixFilename(string & file)
-{
-  size_t ind = file.rfind(".bag");
-  // If requested ends in .bag, this is literal name do not append date
-  if (ind != string::npos && ind == file.size() - 4) {
-    return true;
-  }
-  // Otherwise treat as prefix and append datetime and extension
-  file += timeAsStr() + ".bag";
-  return true;
-}
-
 string Snapshotter::timeAsStr()
 {
-  std::stringstream msg;
-  const auto now = std::chrono::system_clock::now();
-  const auto now_in_t = std::chrono::system_clock::to_time_t(now);
-  msg << std::put_time(std::localtime(&now_in_t), "%Y-%m-%d-%H-%M-%S");
-  return msg.str();
+  return currentDateTimeStr();
 }
 
 void Snapshotter::topicCb(
@@ -517,11 +515,9 @@ void Snapshotter::triggerSnapshotCb(
 {
   (void)request_header;
 
-  if (req->filename.empty() || !postfixFilename(req->filename)) {
-    res->success = false;
-    res->message = "Invalid filename";
-    return;
-  }
+  // The filename is used verbatim as the bag URI (a directory in ROS 2). If empty (e.g. a
+  // manual service call), fall back to a unique datetime-based name.
+  const std::string bag_uri = req->filename.empty() ? timeAsStr() : req->filename;
 
   // Store if we were recording prior to write to restore this state after write
   bool recording_prior{true};
@@ -558,7 +554,7 @@ void Snapshotter::triggerSnapshotCb(
   rosbag2_cpp::Writer bag_writer{};
 
   try {
-    bag_writer.open(req->filename);
+    bag_writer.open(bag_uri);
   } catch (const std::exception & ex) {
     res->success = false;
     res->message = "Unable to open file for writing.";
@@ -792,28 +788,16 @@ void SnapshotterClient::setSnapshotterClientOptions(const SnapshotterClientOptio
       req->topics.push_back(topic.asMessage());
     }
 
-    // Prefix mode
-    if (opts.filename_.empty()) {
-      req->filename = opts.prefix_;
-      size_t ind = req->filename.rfind(".bag");
-      if (ind != string::npos && ind == req->filename.size() - 4) {
-        req->filename.erase(ind);
-      }
-    } else {
+    // An explicit filename is used verbatim; otherwise build a unique name from the optional
+    // prefix plus the current datetime. ROS 2 bags are directories, so no extension is added.
+    if (!opts.filename_.empty()) {
       req->filename = opts.filename_;
-      size_t ind = req->filename.rfind(".bag");
-      if (ind == string::npos || ind != req->filename.size() - 4) {
-        req->filename += ".bag";
-      }
+    } else {
+      req->filename = opts.prefix_ + currentDateTimeStr();
     }
 
-    // Resolve filename relative to clients working directory to avoid confusion
-    // Special case of no specified file, ensure still in working directory of client
-    if (req->filename.empty()) {
-      req->filename = "./";
-    }
-    std::filesystem::path p(std::filesystem::absolute(req->filename));
-    req->filename = p.string();
+    // Resolve relative to the client's working directory to avoid ambiguity.
+    req->filename = std::filesystem::absolute(req->filename).string();
 
     auto result_future = client->async_send_request(req);
     auto future_result =

@@ -207,7 +207,7 @@ private:
   void _clear();
   // Truncate front of queue as needed to fit a new message of specified size and time.
   // Returns False if this is impossible.
-  bool preparePush(int32_t size, rclcpp::Time const & time);
+  bool preparePush(int64_t size, rclcpp::Time const & time);
 };
 
 // Snapshotter node. Maintains a circular buffer of the most recent messages
@@ -243,8 +243,6 @@ private:
   // Replace individual topic limits with node defaults if they are
   // flagged for it (see SnapshotterTopicOptions)
   void fixTopicOptions(SnapshotterTopicOptions & options);
-  // If file is "prefix" mode (doesn't end in .bag), append current datetime and .bag to end
-  bool postfixFilename(std::string & file);
   /// Return current local datetime as a string such as 2018-05-22-14-28-51.
   // Used to generate bag filenames
   std::string timeAsStr();
