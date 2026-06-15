@@ -250,6 +250,9 @@ private:
   std::string timeAsStr();
   // Clear the internal buffers of all topics. Used when resuming after a pause to avoid time gaps
   void clear();
+  // Determine the QoS to subscribe with for a topic, adopting an existing publisher's
+  // offered QoS when available, otherwise falling back to a permissive best-effort profile
+  rclcpp::QoS resolveQoS(const std::string & topic) const;
   // Subscribe to one of the topics, setting up the callback to add to the respective queue
   void subscribe(
     const TopicDetails & topic_details,
