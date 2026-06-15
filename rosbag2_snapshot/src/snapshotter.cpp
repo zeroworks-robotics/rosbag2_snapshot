@@ -72,21 +72,21 @@ std::string currentDateTimeStr()
 }  // namespace
 
 const rclcpp::Duration SnapshotterTopicOptions::NO_DURATION_LIMIT = rclcpp::Duration(-1s);
-const int32_t SnapshotterTopicOptions::NO_MEMORY_LIMIT = -1;
+const int64_t SnapshotterTopicOptions::NO_MEMORY_LIMIT = -1;
 const rclcpp::Duration SnapshotterTopicOptions::INHERIT_DURATION_LIMIT = rclcpp::Duration(0s);
-const int32_t SnapshotterTopicOptions::INHERIT_MEMORY_LIMIT = 0;
+const int64_t SnapshotterTopicOptions::INHERIT_MEMORY_LIMIT = 0;
 static constexpr uint32_t MB_TO_B = 1e6;
 
 SnapshotterTopicOptions::SnapshotterTopicOptions(
   rclcpp::Duration duration_limit,
-  int32_t memory_limit)
+  int64_t memory_limit)
 : duration_limit_(duration_limit), memory_limit_(memory_limit)
 {
 }
 
 SnapshotterOptions::SnapshotterOptions(
   rclcpp::Duration default_duration_limit,
-  int32_t default_memory_limit)
+  int64_t default_memory_limit)
 : default_duration_limit_(default_duration_limit),
   default_memory_limit_(default_memory_limit),
   topics_()
@@ -96,7 +96,7 @@ SnapshotterOptions::SnapshotterOptions(
 bool SnapshotterOptions::addTopic(
   const TopicDetails & topic_details,
   rclcpp::Duration duration,
-  int32_t memory)
+  int64_t memory)
 {
   SnapshotterTopicOptions ops(duration, memory);
   std::pair<topics_t::iterator, bool> ret;
@@ -305,18 +305,18 @@ void Snapshotter::parseOptionsFromParams()
     throw ex;
   }
 
+  double default_memory_limit_mb = -1.0;
   try {
-    options_.default_memory_limit_ =
-      declare_parameter<double>("default_memory_limit", -1.0);
+    default_memory_limit_mb = declare_parameter<double>("default_memory_limit", -1.0);
   } catch (const rclcpp::ParameterTypeException & ex) {
     RCLCPP_ERROR(get_logger(), "default_memory_limit is of incorrect type.");
     throw ex;
   }
 
-  // Convert memory limit in MB to B
-  if (options_.default_memory_limit_ != -1.0) {
-    options_.default_memory_limit_ *= MB_TO_B;
-  }
+  // Convert memory limit in MB to B. Negative values are sentinels (no limit) and not scaled.
+  options_.default_memory_limit_ = (default_memory_limit_mb < 0.0) ?
+    static_cast<int64_t>(default_memory_limit_mb) :
+    static_cast<int64_t>(default_memory_limit_mb * MB_TO_B);
 
   try {
     topics = declare_parameter<std::vector<std::string>>(
@@ -365,8 +365,8 @@ void Snapshotter::parseOptionsFromParams()
         // Convert memory limit in MB to B, matching default_memory_limit handling.
         // Negative values are sentinels (NO_MEMORY_LIMIT) and must not be scaled.
         opts.memory_limit_ = (memory_limit_mb < 0.0) ?
-          static_cast<int32_t>(memory_limit_mb) :
-          static_cast<int32_t>(memory_limit_mb * MB_TO_B);
+          static_cast<int64_t>(memory_limit_mb) :
+          static_cast<int64_t>(memory_limit_mb * MB_TO_B);
       } catch (const rclcpp::ParameterTypeException & ex) {
         RCLCPP_ERROR(
           get_logger(), "Memory limit for topic %s is of the wrong type.", topic.c_str());
