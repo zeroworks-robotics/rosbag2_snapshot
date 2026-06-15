@@ -174,15 +174,10 @@ bool MessageQueue::preparePush(int32_t size, rclcpp::Time const & time)
 }
 void MessageQueue::push(SnapshotMessage const & _out)
 {
-  auto ret = lock.try_lock();
-  if (!ret) {
-    RCLCPP_ERROR(logger_, "Failed to lock. Time %f", _out.time.seconds());
-    return;
-  }
+  // Block to acquire the lock rather than dropping the message on contention. writeTopic only
+  // holds this lock briefly (to copy the buffer), so the callback is not stalled by disk I/O.
+  std::lock_guard<std::mutex> l(lock);
   _push(_out);
-  if (ret) {
-    lock.unlock();
-  }
 }
 
 SnapshotMessage MessageQueue::pop()
@@ -484,10 +479,14 @@ bool Snapshotter::writeTopic(
   const TriggerSnapshot::Request::SharedPtr & req,
   const TriggerSnapshot::Response::SharedPtr & res)
 {
-  // acquire lock for this queue
-  std::lock_guard l(message_queue.lock);
-
-  MessageQueue::range_t range = message_queue.rangeFromTimes(req->start_time, req->stop_time);
+  // Copy the messages in range under the lock, then release it before doing disk I/O so the
+  // subscriber callback is neither blocked nor forced to drop messages during the write.
+  std::vector<SnapshotMessage> messages;
+  {
+    std::lock_guard<std::mutex> l(message_queue.lock);
+    MessageQueue::range_t range = message_queue.rangeFromTimes(req->start_time, req->stop_time);
+    messages.assign(range.first, range.second);
+  }
 
   rosbag2_storage::TopicMetadata tm;
   tm.name = topic_details.name;
@@ -496,19 +495,13 @@ bool Snapshotter::writeTopic(
 
   bag_writer.create_topic(tm);
 
-  for (auto msg_it = range.first; msg_it != range.second; ++msg_it) {
-    // Create BAG message
+  for (const auto & snapshot_msg : messages) {
     auto bag_message = std::make_shared<rosbag2_storage::SerializedBagMessage>();
-    auto ret = rcutils_system_time_now(&bag_message->time_stamp);
-    if (ret != RCL_RET_OK) {
-      RCLCPP_ERROR(get_logger(), "Failed to assign time to rosbag message.");
-      return false;
-    }
-
     bag_message->topic_name = tm.name;
-    bag_message->time_stamp = msg_it->time.nanoseconds();
+    // Use the message's arrival time (not the current time) as the bag timestamp.
+    bag_message->time_stamp = snapshot_msg.time.nanoseconds();
     bag_message->serialized_data = std::make_shared<rcutils_uint8_array_t>(
-      msg_it->msg->get_rcl_serialized_message()
+      snapshot_msg.msg->get_rcl_serialized_message()
     );
 
     bag_writer.write(bag_message);
