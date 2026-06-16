@@ -1,2 +1,7 @@
 .vscode/
 *.swp
+
+# colcon build artifacts
+build/
+install/
+log/

@@ -58,22 +58,35 @@ using std::shared_ptr;
 using std::string;
 using std_srvs::srv::SetBool;
 
+namespace
+{
+// Current local datetime as a string such as 2018-05-22-14-28-51, used to build bag names.
+std::string currentDateTimeStr()
+{
+  std::stringstream msg;
+  const auto now = std::chrono::system_clock::now();
+  const auto now_in_t = std::chrono::system_clock::to_time_t(now);
+  msg << std::put_time(std::localtime(&now_in_t), "%Y-%m-%d-%H-%M-%S");
+  return msg.str();
+}
+}  // namespace
+
 const rclcpp::Duration SnapshotterTopicOptions::NO_DURATION_LIMIT = rclcpp::Duration(-1s);
-const int32_t SnapshotterTopicOptions::NO_MEMORY_LIMIT = -1;
+const int64_t SnapshotterTopicOptions::NO_MEMORY_LIMIT = -1;
 const rclcpp::Duration SnapshotterTopicOptions::INHERIT_DURATION_LIMIT = rclcpp::Duration(0s);
-const int32_t SnapshotterTopicOptions::INHERIT_MEMORY_LIMIT = 0;
+const int64_t SnapshotterTopicOptions::INHERIT_MEMORY_LIMIT = 0;
 static constexpr uint32_t MB_TO_B = 1e6;
 
 SnapshotterTopicOptions::SnapshotterTopicOptions(
   rclcpp::Duration duration_limit,
-  int32_t memory_limit)
+  int64_t memory_limit)
 : duration_limit_(duration_limit), memory_limit_(memory_limit)
 {
 }
 
 SnapshotterOptions::SnapshotterOptions(
   rclcpp::Duration default_duration_limit,
-  int32_t default_memory_limit)
+  int64_t default_memory_limit)
 : default_duration_limit_(default_duration_limit),
   default_memory_limit_(default_memory_limit),
   topics_()
@@ -83,7 +96,7 @@ SnapshotterOptions::SnapshotterOptions(
 bool SnapshotterOptions::addTopic(
   const TopicDetails & topic_details,
   rclcpp::Duration duration,
-  int32_t memory)
+  int64_t memory)
 {
   SnapshotterTopicOptions ops(duration, memory);
   std::pair<topics_t::iterator, bool> ret;
@@ -133,7 +146,7 @@ rclcpp::Duration MessageQueue::duration() const
   return queue_.back().time - queue_.front().time;
 }
 
-bool MessageQueue::preparePush(int32_t size, rclcpp::Time const & time)
+bool MessageQueue::preparePush(int64_t size, rclcpp::Time const & time)
 {
   // If new message is older than back of queue, time has gone backwards and buffer must be cleared
   if (!queue_.empty() && time < queue_.back().time) {
@@ -174,15 +187,10 @@ bool MessageQueue::preparePush(int32_t size, rclcpp::Time const & time)
 }
 void MessageQueue::push(SnapshotMessage const & _out)
 {
-  auto ret = lock.try_lock();
-  if (!ret) {
-    RCLCPP_ERROR(logger_, "Failed to lock. Time %f", _out.time.seconds());
-    return;
-  }
+  // Block to acquire the lock rather than dropping the message on contention. writeTopic only
+  // holds this lock briefly (to copy the buffer), so the callback is not stalled by disk I/O.
+  std::lock_guard<std::mutex> l(lock);
   _push(_out);
-  if (ret) {
-    lock.unlock();
-  }
 }
 
 SnapshotMessage MessageQueue::pop()
@@ -198,14 +206,15 @@ int64_t MessageQueue::getMessageSize(SnapshotMessage const & snapshot_msg) const
 
 void MessageQueue::_push(SnapshotMessage const & _out)
 {
-  int32_t size = _out.msg->size();
+  // Account for the full stored size (payload + metadata) consistently, both when deciding
+  // whether the message fits and when tracking the running total.
+  const int64_t size = getMessageSize(_out);
   // If message cannot be added without violating limits, it must be dropped
   if (!preparePush(size, _out.time)) {
     return;
   }
   queue_.push_back(_out);
-  // Add size of new message to running count to maintain correctness
-  size_ += getMessageSize(_out);
+  size_ += size;
 }
 
 SnapshotMessage MessageQueue::_pop()
@@ -296,18 +305,18 @@ void Snapshotter::parseOptionsFromParams()
     throw ex;
   }
 
+  double default_memory_limit_mb = -1.0;
   try {
-    options_.default_memory_limit_ =
-      declare_parameter<double>("default_memory_limit", -1.0);
+    default_memory_limit_mb = declare_parameter<double>("default_memory_limit", -1.0);
   } catch (const rclcpp::ParameterTypeException & ex) {
     RCLCPP_ERROR(get_logger(), "default_memory_limit is of incorrect type.");
     throw ex;
   }
 
-  // Convert memory limit in MB to B
-  if (options_.default_memory_limit_ != -1.0) {
-    options_.default_memory_limit_ *= MB_TO_B;
-  }
+  // Convert memory limit in MB to B. Negative values are sentinels (no limit) and not scaled.
+  options_.default_memory_limit_ = (default_memory_limit_mb < 0.0) ?
+    static_cast<int64_t>(default_memory_limit_mb) :
+    static_cast<int64_t>(default_memory_limit_mb * MB_TO_B);
 
   try {
     topics = declare_parameter<std::vector<std::string>>(
@@ -328,37 +337,40 @@ void Snapshotter::parseOptionsFromParams()
       SnapshotterTopicOptions opts{};
 
       try {
-        topic_type = declare_parameter<std::string>(prefix + ".type");
+        topic_type = declare_parameter<std::string>(prefix + ".type", "");
       } catch (const rclcpp::ParameterTypeException & ex) {
-        if (std::string{ex.what()}.find("not set") == std::string::npos) {
-          RCLCPP_ERROR(get_logger(), "Topic type must be a string.");
-        } else {
-          RCLCPP_ERROR(get_logger(), "Topic %s is missing a type.", topic.c_str());
-        }
+        RCLCPP_ERROR(get_logger(), "Topic type must be a string.");
+        throw ex;
+      }
 
+      if (topic_type.empty()) {
+        RCLCPP_ERROR(get_logger(), "Topic %s is missing a type.", topic.c_str());
+        throw std::invalid_argument{"Topic is missing a type."};
+      }
+
+      try {
+        // Default of 0.0s is the INHERIT sentinel; resolved against the node default later.
+        opts.duration_limit_ = rclcpp::Duration::from_seconds(
+          declare_parameter<double>(prefix + ".duration", 0.0)
+        );
+      } catch (const rclcpp::ParameterTypeException & ex) {
+        RCLCPP_ERROR(
+          get_logger(), "Duration limit for topic %s must be a double.", topic.c_str());
         throw ex;
       }
 
       try {
-        opts.duration_limit_ = rclcpp::Duration::from_seconds(
-          declare_parameter<double>(prefix + ".duration")
-        );
+        // Default of 0.0 is the INHERIT sentinel; resolved against the node default later.
+        const double memory_limit_mb = declare_parameter<double>(prefix + ".memory", 0.0);
+        // Convert memory limit in MB to B, matching default_memory_limit handling.
+        // Negative values are sentinels (NO_MEMORY_LIMIT) and must not be scaled.
+        opts.memory_limit_ = (memory_limit_mb < 0.0) ?
+          static_cast<int64_t>(memory_limit_mb) :
+          static_cast<int64_t>(memory_limit_mb * MB_TO_B);
       } catch (const rclcpp::ParameterTypeException & ex) {
-        if (std::string{ex.what()}.find("not set") == std::string::npos) {
-          RCLCPP_ERROR(
-            get_logger(), "Duration limit for topic %s must be a double.", topic.c_str());
-          throw ex;
-        }
-      }
-
-      try {
-        opts.memory_limit_ = declare_parameter<double>(prefix + ".memory");
-      } catch (const rclcpp::ParameterTypeException & ex) {
-        if (std::string{ex.what()}.find("not set") == std::string::npos) {
-          RCLCPP_ERROR(
-            get_logger(), "Memory limit for topic %s is of the wrong type.", topic.c_str());
-          throw ex;
-        }
+        RCLCPP_ERROR(
+          get_logger(), "Memory limit for topic %s is of the wrong type.", topic.c_str());
+        throw ex;
       }
 
       TopicDetails dets{};
@@ -385,25 +397,9 @@ void Snapshotter::fixTopicOptions(SnapshotterTopicOptions & options)
   }
 }
 
-bool Snapshotter::postfixFilename(string & file)
-{
-  size_t ind = file.rfind(".bag");
-  // If requested ends in .bag, this is literal name do not append date
-  if (ind != string::npos && ind == file.size() - 4) {
-    return true;
-  }
-  // Otherwise treat as prefix and append datetime and extension
-  file += timeAsStr() + ".bag";
-  return true;
-}
-
 string Snapshotter::timeAsStr()
 {
-  std::stringstream msg;
-  const auto now = std::chrono::system_clock::now();
-  const auto now_in_t = std::chrono::system_clock::to_time_t(now);
-  msg << std::put_time(std::localtime(&now_in_t), "%Y-%m-%d-%H-%M-%S");
-  return msg.str();
+  return currentDateTimeStr();
 }
 
 void Snapshotter::topicCb(
@@ -423,6 +419,38 @@ void Snapshotter::topicCb(
   queue->push(out);
 }
 
+rclcpp::QoS Snapshotter::resolveQoS(const std::string & topic) const
+{
+  // Default to a reasonably deep, permissive (best-effort) profile. A best-effort
+  // subscription can receive from both reliable and best-effort publishers, whereas
+  // a reliable subscription silently drops best-effort (e.g. SensorData) publishers.
+  rclcpp::QoS qos{rclcpp::KeepLast(QUEUE_SIZE)};
+  qos.best_effort();
+
+  // If a publisher already exists, adopt the reliability and durability it offers so we
+  // connect cleanly (e.g. transient_local latched topics). History/depth are intentionally
+  // kept at KeepLast(QUEUE_SIZE): publisher endpoint info often reports an UNKNOWN history
+  // policy which is invalid to create a subscription with.
+  const auto endpoints = get_publishers_info_by_topic(topic);
+  if (!endpoints.empty()) {
+    const auto & profile = endpoints.front().qos_profile();
+    if (profile.reliability() != rclcpp::ReliabilityPolicy::Unknown) {
+      qos.reliability(profile.reliability());
+    }
+    if (profile.durability() != rclcpp::DurabilityPolicy::Unknown) {
+      qos.durability(profile.durability());
+    }
+    if (endpoints.size() > 1) {
+      RCLCPP_WARN(
+        get_logger(),
+        "Topic %s has multiple publishers with possibly differing QoS; "
+        "adopting the QoS of the first one.",
+        topic.c_str());
+    }
+  }
+  return qos;
+}
+
 void Snapshotter::subscribe(
   const TopicDetails & topic_details,
   std::shared_ptr<MessageQueue> queue)
@@ -430,13 +458,11 @@ void Snapshotter::subscribe(
   RCLCPP_INFO(get_logger(), "Subscribing to %s", topic_details.name.c_str());
 
   auto opts = rclcpp::SubscriptionOptions{};
-  opts.topic_stats_options.state = rclcpp::TopicStatisticsState::Enable;
-  opts.topic_stats_options.publish_topic = topic_details.name + "/statistics";
 
   auto sub = create_generic_subscription(
     topic_details.name,
     topic_details.type,
-    rclcpp::QoS{10},
+    resolveQoS(topic_details.name),
     std::bind(&Snapshotter::topicCb, this, _1, queue),
     opts
   );
@@ -451,10 +477,14 @@ bool Snapshotter::writeTopic(
   const TriggerSnapshot::Request::SharedPtr & req,
   const TriggerSnapshot::Response::SharedPtr & res)
 {
-  // acquire lock for this queue
-  std::lock_guard l(message_queue.lock);
-
-  MessageQueue::range_t range = message_queue.rangeFromTimes(req->start_time, req->stop_time);
+  // Copy the messages in range under the lock, then release it before doing disk I/O so the
+  // subscriber callback is neither blocked nor forced to drop messages during the write.
+  std::vector<SnapshotMessage> messages;
+  {
+    std::lock_guard<std::mutex> l(message_queue.lock);
+    MessageQueue::range_t range = message_queue.rangeFromTimes(req->start_time, req->stop_time);
+    messages.assign(range.first, range.second);
+  }
 
   rosbag2_storage::TopicMetadata tm;
   tm.name = topic_details.name;
@@ -463,19 +493,13 @@ bool Snapshotter::writeTopic(
 
   bag_writer.create_topic(tm);
 
-  for (auto msg_it = range.first; msg_it != range.second; ++msg_it) {
-    // Create BAG message
+  for (const auto & snapshot_msg : messages) {
     auto bag_message = std::make_shared<rosbag2_storage::SerializedBagMessage>();
-    auto ret = rcutils_system_time_now(&bag_message->time_stamp);
-    if (ret != RCL_RET_OK) {
-      RCLCPP_ERROR(get_logger(), "Failed to assign time to rosbag message.");
-      return false;
-    }
-
     bag_message->topic_name = tm.name;
-    bag_message->time_stamp = msg_it->time.nanoseconds();
+    // Use the message's arrival time (not the current time) as the bag timestamp.
+    bag_message->time_stamp = snapshot_msg.time.nanoseconds();
     bag_message->serialized_data = std::make_shared<rcutils_uint8_array_t>(
-      msg_it->msg->get_rcl_serialized_message()
+      snapshot_msg.msg->get_rcl_serialized_message()
     );
 
     bag_writer.write(bag_message);
@@ -491,11 +515,9 @@ void Snapshotter::triggerSnapshotCb(
 {
   (void)request_header;
 
-  if (req->filename.empty() || !postfixFilename(req->filename)) {
-    res->success = false;
-    res->message = "Invalid filename";
-    return;
-  }
+  // The filename is used verbatim as the bag URI (a directory in ROS 2). If empty (e.g. a
+  // manual service call), fall back to a unique datetime-based name.
+  const std::string bag_uri = req->filename.empty() ? timeAsStr() : req->filename;
 
   // Store if we were recording prior to write to restore this state after write
   bool recording_prior{true};
@@ -532,7 +554,7 @@ void Snapshotter::triggerSnapshotCb(
   rosbag2_cpp::Writer bag_writer{};
 
   try {
-    bag_writer.open(req->filename);
+    bag_writer.open(bag_uri);
   } catch (const std::exception & ex) {
     res->success = false;
     res->message = "Unable to open file for writing.";
@@ -692,12 +714,11 @@ SnapshotterClient::SnapshotterClient(const rclcpp::NodeOptions & options)
   std::vector<std::string> topic_names{};
 
   try {
-    topic_names = declare_parameter<std::vector<std::string>>("topics");
+    topic_names = declare_parameter<std::vector<std::string>>(
+      "topics", std::vector<std::string>{});
   } catch (const rclcpp::ParameterTypeException & ex) {
-    if (std::string{ex.what()}.find("not set") == std::string::npos) {
-      RCLCPP_ERROR(get_logger(), "topics must be an array of strings.");
-      throw ex;
-    }
+    RCLCPP_ERROR(get_logger(), "topics must be an array of strings.");
+    throw ex;
   }
 
   if (topic_names.size() > 0) {
@@ -706,15 +727,15 @@ SnapshotterClient::SnapshotterClient(const rclcpp::NodeOptions & options)
       std::string topic_type{};
 
       try {
-        topic_type = declare_parameter<std::string>(prefix + ".type");
+        topic_type = declare_parameter<std::string>(prefix + ".type", "");
       } catch (const rclcpp::ParameterTypeException & ex) {
-        if (std::string{ex.what()}.find("not set") == std::string::npos) {
-          RCLCPP_ERROR(get_logger(), "Topic type must be a string.");
-        } else {
-          RCLCPP_ERROR(get_logger(), "Topic %s is missing a type.", topic.c_str());
-        }
-
+        RCLCPP_ERROR(get_logger(), "Topic type must be a string.");
         throw ex;
+      }
+
+      if (topic_type.empty()) {
+        RCLCPP_ERROR(get_logger(), "Topic %s is missing a type.", topic.c_str());
+        throw std::invalid_argument{"Topic is missing a type."};
       }
 
       TopicDetails details{};
@@ -725,25 +746,17 @@ SnapshotterClient::SnapshotterClient(const rclcpp::NodeOptions & options)
   }
 
   try {
-    opts.filename_ = declare_parameter<std::string>("filename");
+    opts.filename_ = declare_parameter<std::string>("filename", "");
   } catch (const rclcpp::ParameterTypeException & ex) {
-    if (opts.action_ == SnapshotterClientOptions::TRIGGER_WRITE &&
-      std::string{ex.what()}.find("not set") == std::string::npos)
-    {
-      RCLCPP_ERROR(get_logger(), "filename must be a string.");
-      throw ex;
-    }
+    RCLCPP_ERROR(get_logger(), "filename must be a string.");
+    throw ex;
   }
 
   try {
-    opts.prefix_ = declare_parameter<std::string>("prefix");
+    opts.prefix_ = declare_parameter<std::string>("prefix", "");
   } catch (const rclcpp::ParameterTypeException & ex) {
-    if (opts.action_ == SnapshotterClientOptions::TRIGGER_WRITE &&
-      std::string{ex.what()}.find("not set") == std::string::npos)
-    {
-      RCLCPP_ERROR(get_logger(), "prefix must be a string.");
-      throw ex;
-    }
+    RCLCPP_ERROR(get_logger(), "prefix must be a string.");
+    throw ex;
   }
 
   if (opts.action_ == SnapshotterClientOptions::TRIGGER_WRITE && opts.topics_.size() == 0) {
@@ -752,6 +765,10 @@ SnapshotterClient::SnapshotterClient(const rclcpp::NodeOptions & options)
   }
 
   setSnapshotterClientOptions(opts);
+
+  // This is a one-shot client: the action has completed, so shut down the context to
+  // stop the component executable from spinning indefinitely and allow the process to exit.
+  rclcpp::shutdown();
 }
 
 void SnapshotterClient::setSnapshotterClientOptions(const SnapshotterClientOptions & opts)
@@ -765,40 +782,28 @@ void SnapshotterClient::setSnapshotterClientOptions(const SnapshotterClientOptio
       };
     }
 
-    TriggerSnapshot::Request::SharedPtr req;
+    auto req = std::make_shared<TriggerSnapshot::Request>();
 
     for (const auto & topic : opts.topics_) {
       req->topics.push_back(topic.asMessage());
     }
 
-    // Prefix mode
-    if (opts.filename_.empty()) {
-      req->filename = opts.prefix_;
-      size_t ind = req->filename.rfind(".bag");
-      if (ind != string::npos && ind == req->filename.size() - 4) {
-        req->filename.erase(ind);
-      }
-    } else {
+    // An explicit filename is used verbatim; otherwise build a unique name from the optional
+    // prefix plus the current datetime. ROS 2 bags are directories, so no extension is added.
+    if (!opts.filename_.empty()) {
       req->filename = opts.filename_;
-      size_t ind = req->filename.rfind(".bag");
-      if (ind == string::npos || ind != req->filename.size() - 4) {
-        req->filename += ".bag";
-      }
+    } else {
+      req->filename = opts.prefix_ + currentDateTimeStr();
     }
 
-    // Resolve filename relative to clients working directory to avoid confusion
-    // Special case of no specified file, ensure still in working directory of client
-    if (req->filename.empty()) {
-      req->filename = "./";
-    }
-    std::filesystem::path p(std::filesystem::absolute(req->filename));
-    req->filename = p.string();
+    // Resolve relative to the client's working directory to avoid ambiguity.
+    req->filename = std::filesystem::absolute(req->filename).string();
 
     auto result_future = client->async_send_request(req);
     auto future_result =
       rclcpp::spin_until_future_complete(this->get_node_base_interface(), result_future);
 
-    if (future_result == rclcpp::FutureReturnCode::SUCCESS) {
+    if (future_result != rclcpp::FutureReturnCode::SUCCESS) {
       RCLCPP_ERROR(get_logger(), "Calling the service failed.");
     } else {
       auto result = result_future.get();
@@ -823,14 +828,14 @@ void SnapshotterClient::setSnapshotterClientOptions(const SnapshotterClientOptio
       };
     }
 
-    SetBool::Request::SharedPtr req;
+    auto req = std::make_shared<SetBool::Request>();
     req->data = (opts.action_ == SnapshotterClientOptions::RESUME);
 
     auto result_future = client->async_send_request(req);
     auto future_result =
       rclcpp::spin_until_future_complete(this->get_node_base_interface(), result_future);
 
-    if (future_result == rclcpp::FutureReturnCode::SUCCESS) {
+    if (future_result != rclcpp::FutureReturnCode::SUCCESS) {
       RCLCPP_ERROR(get_logger(), "Calling the service failed.");
     } else {
       auto result = result_future.get();

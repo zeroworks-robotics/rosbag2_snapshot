@@ -37,14 +37,17 @@ Buffer recent messages until triggered to write or trigger an already running in
 
 ### Client
 
-###### Write all buffered data to `<datetime>.bag`
+A ROS 2 bag is a directory, so the output name is used as-is with no file extension appended.
+Use `filename` for an exact name, or `prefix` to auto-append the current datetime.
+
+###### Write all buffered data to a `<datetime>` bag
 `ros2 run rosbag2_snapshot snapshotter_client --ros-params -p action_type:=trigger_write`
 
-###### Write buffered data from selected topics to `new_lighting<datetime>.bag`
-`ros2 run rosbag2_snapshot snapshotter_client --ros-params -p filename:=new_lighting -p topics:=["/camera/image_raw", "/camera/camera_info"]`
+###### Write buffered data from selected topics to `new_lighting<datetime>`
+`ros2 run rosbag2_snapshot snapshotter_client --ros-params -p prefix:=new_lighting -p topics:=["/camera/image_raw", "/camera/camera_info"]`
 
-###### Write all buffered data to `/home/user/crashed_into_wall.bag`
-`ros2 run rosbag2_snapshot snapshotter_client --ros-params -p filename:="/home/user/crashed_into_wall.bag"`
+###### Write all buffered data to the exact path `/home/user/crashed_into_wall`
+`ros2 run rosbag2_snapshot snapshotter_client --ros-params -p filename:="/home/user/crashed_into_wall"`
 
 ###### Pause buffering of new data, holding current buffer in memory until resumed or write is triggered
 `ros2 run rosbag2_snapshot snapshotter_client --ros-params -p action_type:=pause`
